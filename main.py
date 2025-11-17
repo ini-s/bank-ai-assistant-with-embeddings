@@ -8,9 +8,16 @@ import json
 load_dotenv()
 
 data_folder = "data"
+embeded_folder = "data-embeddings"
 max_retries = 3
 
-def load_file(path):
+
+def ensure_dirs():
+    os.makedirs(data_folder, exist_ok=True)
+    os.makedirs(embeded_folder, exist_ok=True)
+
+
+def read_file(path):
     try:
         with open(path, 'r', encoding="utf-8") as f:
             document_text = f.read()
@@ -24,44 +31,71 @@ def cosine_similarity(a, b):
     return np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b))
 
 
-# def sync_docs_and_embeddings(client, docs, embeddings, data_folder):
-#     try:
-#         files = [file for file in os.listdir(data_folder) if file.lower().endswith(".txt")]
-#     except Exception as e:
-#         files = []
+def embed_files(client):
+    txt_files = [f for f in os.listdir(
+        data_folder) if f.lower().endswith(".txt")]
+    if not txt_files:
+        print(f"No .txt files found in {data_folder}.")
+        return
 
-#     for trial in range(max_retries):
-#         try:
-#             res = client.embeddings.create(input=docs[key](), model="text-embedding-3-small")
-#             embeddings[key] = np.array(res.data[0].embedding)
+    for fname in txt_files:
+        src_path = os.path.join(data_folder, fname)
+        emb_path = os.path.join(embeded_folder, fname + ".npy")
+
+        if os.path.exists(emb_path):
+            print(f"Skipping (already embedded): {fname}")
+            continue
+
+        text = read_file(src_path).strip()
+        if not text:
+            print(f"Skipping empty file: {fname}")
+            continue
+
+        try:
+            resp = client.embeddings.create(
+                input=text, model="text-embedding-3-small")
+            vec = np.array(resp.data[0].embedding, dtype=np.float32)
+            np.save(emb_path, vec)
+            print(f"Embedded: {fname} -> {emb_path} (dim={vec.shape[0]})")
+            
+        except Exception as e:
+            print(e)
+
 
 def BANK_AI_ASSISTANT():
+    ensure_dirs()
+
     client = AzureOpenAI(
         api_version="2024-12-01-preview",
         azure_endpoint=os.getenv("API_ENDPOINT"),
         api_key=os.getenv("API_KEY"),
     )
 
+    embed_files(client)
+
     chat_history = []
     history_limit = 4
 
-    docs = {
-        "bank_policy": lambda: load_file("bank_policy.txt"),
-        "loan_policy": lambda: load_file("loan_policy.txt"),
-        "faq": lambda: load_file("faq.txt"),
-        "alatxplore.txt": lambda: load_file("alatxplore.txt"),
-        "sara-faq": lambda: load_file("sara-faq.txt"),
-        "sara-loan": lambda: load_file("sara-loan.txt")
-    }
-
+    docs = {}
     embeddings = {}
-    for key, value in docs.items():
-        try:
-            res = client.embeddings.create(
-                input=value(), model="text-embedding-3-small")
-            embeddings[key] = np.array(res.data[0].embedding)
-        except Exception as e:
-            print(e)
+
+    for fname in os.listdir(data_folder):
+        if not fname.endswith(".txt"):
+            continue
+
+        doc_path = os.path.join(data_folder, fname)
+        emb_path = os.path.join(embeded_folder, fname + ".npy")
+
+        docs[fname] = lambda p = doc_path: read_file(p)
+        if os.path.exists(emb_path):
+            embeddings[fname] = np.load(emb_path)
+        else:
+            print(
+                f"WARNING: No embedding found for {fname}. Run embed_data_files.py")
+
+    if not embeddings:
+        print("No embeddings loaded. Add .txt files to the data folder and run the script.")
+        return
 
     while True:
         question = input("Ask a question: ")
@@ -69,31 +103,24 @@ def BANK_AI_ASSISTANT():
             print("👋 Goodbye!")
             exit()
 
-        q_embed = None
         try:
-            q_embed = np.array(client.embeddings.create(
-                input=question, model="text-embedding-3-small").data[0].embedding)
+            q_resp = client.embeddings.create(
+                input=question, model="text-embedding-3-small")
+            q_vec = np.array(q_resp.data[0].embedding, dtype=np.float32)
         except Exception as e:
-            print(e)
-
-        if q_embed is None:
-            print("Could not compute embedding for question. Try again later.")
+            print(f"Could not compute embedding for question: {e}")
             continue
 
         best_doc = None
         best_score = -1
 
         for name, emb in embeddings.items():
-            score = cosine_similarity(q_embed, emb)
+            score = cosine_similarity(q_vec, emb)
             if score > best_score:
                 best_doc = name
                 best_score = score
 
         print(f"Best match: {best_doc} (score={best_score:.2f})")
-
-        if best_doc is None:
-            print("No document embeddings available to answer your question.")
-            continue
 
         context = docs[best_doc]()
 
