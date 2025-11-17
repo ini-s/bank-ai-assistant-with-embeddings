@@ -1,4 +1,3 @@
-
 from openai import AzureOpenAI
 from dotenv import load_dotenv
 import numpy as np
@@ -8,13 +7,19 @@ import json
 load_dotenv()
 
 data_folder = "data"
-embeded_folder = "data-embeddings"
+embedded_folder = "data-embeddings"
 max_retries = 3
 
 
 def ensure_dirs():
     os.makedirs(data_folder, exist_ok=True)
-    os.makedirs(embeded_folder, exist_ok=True)
+    os.makedirs(embedded_folder, exist_ok=True)
+
+
+def get_paths(data_folder, embedded_folder, fname):
+    src_path = os.path.join(data_folder, fname)
+    emb_path = os.path.join(embedded_folder, fname + ".npy")
+    return src_path, emb_path
 
 
 def read_file(path):
@@ -32,15 +37,10 @@ def cosine_similarity(a, b):
 
 
 def embed_files(client):
-    txt_files = [f for f in os.listdir(
-        data_folder) if f.lower().endswith(".txt")]
-    if not txt_files:
-        print(f"No .txt files found in {data_folder}.")
-        return
-
-    for fname in txt_files:
-        src_path = os.path.join(data_folder, fname)
-        emb_path = os.path.join(embeded_folder, fname + ".npy")
+    for fname in os.listdir(data_folder):
+        if not fname.endswith(".txt"):
+            continue
+        src_path, emb_path = get_paths(data_folder, embedded_folder, fname)
 
         if os.path.exists(emb_path):
             print(f"Skipping (already embedded): {fname}")
@@ -52,12 +52,11 @@ def embed_files(client):
             continue
 
         try:
-            resp = client.embeddings.create(
-                input=text, model="text-embedding-3-small")
-            vec = np.array(resp.data[0].embedding, dtype=np.float32)
-            np.save(emb_path, vec)
-            print(f"Embedded: {fname} -> {emb_path} (dim={vec.shape[0]})")
-            
+            resp = np.array(client.embeddings.create(
+                input=text, model="text-embedding-3-small").data[0].embedding)
+            np.save(emb_path, resp)
+            print(f"Embedded: {fname} -> {emb_path}")
+
         except Exception as e:
             print(e)
 
@@ -83,8 +82,7 @@ def BANK_AI_ASSISTANT():
         if not fname.endswith(".txt"):
             continue
 
-        doc_path = os.path.join(data_folder, fname)
-        emb_path = os.path.join(embeded_folder, fname + ".npy")
+        doc_path, emb_path = get_paths(data_folder, embedded_folder, fname)
 
         docs[fname] = lambda p = doc_path: read_file(p)
         if os.path.exists(emb_path):
@@ -104,25 +102,30 @@ def BANK_AI_ASSISTANT():
             exit()
 
         try:
-            q_resp = client.embeddings.create(
-                input=question, model="text-embedding-3-small")
-            q_vec = np.array(q_resp.data[0].embedding, dtype=np.float32)
+            q_embed = np.array(client.embeddings.create(
+                input=question, model="text-embedding-3-small").data[0].embedding)
         except Exception as e:
             print(f"Could not compute embedding for question: {e}")
             continue
 
-        best_doc = None
-        best_score = -1
+        k = 3
+        scores = []
 
         for name, emb in embeddings.items():
-            score = cosine_similarity(q_vec, emb)
-            if score > best_score:
-                best_doc = name
-                best_score = score
+            score = cosine_similarity(q_embed, emb)
+            scores.append((name, score))
 
-        print(f"Best match: {best_doc} (score={best_score:.2f})")
+        scores_sorted = sorted(scores, key=lambda x: x[1], reverse=True)
+        topk_matches = scores_sorted[:k]
 
-        context = docs[best_doc]()
+        print("--- Top relevant documents ---")
+        for i, (name, score) in enumerate(topk_matches):
+            print(f"[{i+1}] {name} (score={score:.2f})")
+
+        best_doc_name, best_score = scores_sorted[0]
+        context = docs[best_doc_name]()
+        print(
+            f"\nUsing only {best_doc_name} (Score: {best_score}) for final answer.")
 
         recent = chat_history[-history_limit:]
         history_for_system = json.dumps(recent, ensure_ascii=False)
@@ -132,7 +135,9 @@ def BANK_AI_ASSISTANT():
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system",
-                        "content": f"You are a helpful banking assistant. This is your conversation history (most recent {len(recent)} turns): {history_for_system}"},
+                        "content": f"""You are a concise helpful banking assistant.
+                            Your response must be brief and clear.
+                            This is your conversation history (most recent {len(recent)} turns): {history_for_system}"""},
                     {"role": "user", "content": f"Using this document: {context}\nQuestion: {question}"},
                 ]
             )
